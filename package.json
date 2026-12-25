@@ -1,0 +1,17 @@
+{
+  "name": "roprorepatched",
+  "version": "6.7.0",
+  "type": "module",
+  "bin": {
+    "RoProRepatched": "src/cli.js"
+  },
+  "scripts": {
+    "patch": "node src/cli.js",
+    "build": "bun scripts/build.js"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  }
+}

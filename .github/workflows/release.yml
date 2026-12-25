@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave blank to use v<package.json version>)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $pkgVersion = [string]$pkg.version
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $tag = "v$pkgVersion"
+          }
+
+          $verMatch = [regex]::Match($tag, '(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?')
+          if ($verMatch.Success) {
+            $patch3 = if ($verMatch.Groups[3].Success) { $verMatch.Groups[3].Value } else { "0" }
+            $patch4 = if ($verMatch.Groups[4].Success) { $verMatch.Groups[4].Value } else { "0" }
+            $winVersion = "$($verMatch.Groups[1].Value).$($verMatch.Groups[2].Value).$patch3.$patch4"
+          } else {
+            $pkgMatch = [regex]::Match($pkgVersion, '(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?')
+            if ($pkgMatch.Success) {
+              $patch3 = if ($pkgMatch.Groups[3].Success) { $pkgMatch.Groups[3].Value } else { "0" }
+              $patch4 = if ($pkgMatch.Groups[4].Success) { $pkgMatch.Groups[4].Value } else { "0" }
+              $winVersion = "$($pkgMatch.Groups[1].Value).$($pkgMatch.Groups[2].Value).$patch3.$patch4"
+            } else {
+              $winVersion = "1.0.0.0"
+            }
+          }
+
+          $isPrerelease = ($env:INPUT_PRERELEASE -eq "true") -or ($tag -match "-")
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "win_version=$winVersion"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "prerelease=$($isPrerelease.ToString().ToLower())"
+
+          Write-Host "Release tag: $tag"
+          Write-Host "Windows PE version: $winVersion"
+          Write-Host "Prerelease: $isPrerelease"
+
+      - name: Build Windows executable
+        shell: pwsh
+        env:
+          WIN_VERSION: ${{ steps.meta.outputs.win_version }}
+        run: |
+          bun scripts/build.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test executable
+        shell: pwsh
+        run: |
+          .\dist\RoProRepatched.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\RoProRepatched.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -Path dist/RoProRepatched.exe).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), "$hash  RoProRepatched.exe`n")
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $env:TAG 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            gh release upload $env:TAG dist/RoProRepatched.exe dist/SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $releaseArgs = @(
+              "release", "create", $env:TAG,
+              "dist/RoProRepatched.exe",
+              "dist/SHA256SUMS.txt",
+              "--title", $env:TAG,
+              "--generate-notes"
+            )
+            if ($env:GITHUB_REF_TYPE -ne "tag") {
+              $releaseArgs += @("--target", $env:GITHUB_SHA)
+            }
+            if ($env:IS_PRERELEASE -eq "true") {
+              $releaseArgs += "--prerelease"
+            }
+            & gh @releaseArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
