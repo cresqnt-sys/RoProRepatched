@@ -28,8 +28,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup Thinpack
+        shell: pwsh
+        run: |
+          $archive = "thinpack-0.8.11-x86_64-pc-windows-msvc.tar.gz"
+          Invoke-WebRequest -Uri "https://github.com/thinpack-js/thinpack.js/releases/download/v0.8.11/$archive" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne "75EE6A98BF9B97A6C7D6A8381F12B895706068729DC41F778E4EACEDC8D008BC") {
+            throw "Unexpected Thinpack checksum"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          tar -xzf $archive -C dist --strip-components 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Resolve release metadata
         id: meta
@@ -80,16 +89,68 @@ jobs:
         env:
           WIN_VERSION: ${{ steps.meta.outputs.win_version }}
         run: |
-          bun scripts/build.js
+          Copy-Item src dist/src -Recurse
+          Copy-Item package.json dist/package.json
+          $backend = Get-Content -Raw src/shims/patchBackend.js | ConvertTo-Json -Compress
+          "export const patchBackendSource = $backend;" | Set-Content dist/src/shims/index.js
+          $cli = Get-Content -Raw src/cli.js
+          $cli.Replace('output: process.stdout', 'output: process.stderr, terminal: false') | Set-Content dist/src/cli.js
+          $exe = "dist/RoProRepatched.exe"
+          .\dist\thinpack.exe pack dist/src/cli.js --compression max -o $exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Invoke-WebRequest -Uri https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe -OutFile dist/rcedit.exe
+          if ((Get-FileHash dist/rcedit.exe).Hash -ne "3E7801DB1A5EDBEC91B49A24A094AAD776CB4515488EA5A4CA2289C400EADE2A") {
+            throw "Unexpected rcedit checksum"
+          }
+          $image = Get-Content -Path $exe -AsByteStream -Raw
+          $headers = [System.Reflection.PortableExecutable.PEHeaders]::new([IO.MemoryStream]::new($image))
+          $lastSection = $headers.SectionHeaders | Sort-Object PointerToRawData | Select-Object -Last 1
+          $payloadOffset = $lastSection.PointerToRawData + $lastSection.SizeOfRawData
+          $thinpackPayload = $image[$payloadOffset..($image.Length - 1)]
+
+          .\dist\rcedit.exe $exe `
+            --set-version-string ProductName "RoProRepatched" `
+            --set-version-string FileDescription "RoPro Extension Patcher" `
+            --set-version-string InternalName "RoProRepatched" `
+            --set-version-string OriginalFilename "RoProRepatched.exe" `
+            --set-version-string CompanyName "" `
+            --set-file-version $env:WIN_VERSION `
+            --set-product-version $env:WIN_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $exe -AsByteStream -Value $thinpackPayload
+
+      - name: Compress Windows executable
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri https://github.com/upx/upx/releases/download/v5.3.1/upx-5.3.1-win64.zip -OutFile dist/upx.zip
+          if ((Get-FileHash dist/upx.zip).Hash -ne "9FF51D1646153B33E8C595B02A4F042FE76BE6E7F0ABCB752918373AC1F9AF04") {
+            throw "Unexpected UPX checksum"
+          }
+          Expand-Archive dist/upx.zip -DestinationPath dist
+          $upx = ".\dist\upx-5.3.1-win64\upx.exe"
+          & $upx --best --lzma dist/RoProRepatched.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $upx --test dist/RoProRepatched.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host ("RoProRepatched.exe size: {0:N1} MB" -f ((Get-Item dist/RoProRepatched.exe).Length / 1e6))
 
       - name: Smoke test executable
         shell: pwsh
         run: |
-          .\dist\RoProRepatched.exe --help
+          $help = .\dist\RoProRepatched.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\dist\RoProRepatched.exe --version
+          if ($help -notcontains "RoProRepatched [path] [options]") {
+            throw "Unexpected CLI help output"
+          }
+          $help
+          $version = .\dist\RoProRepatched.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          if ($version -ne "RoProRepatched v$($pkg.version)") {
+            throw "Unexpected CLI version: $version"
+          }
+          $version
 
       - name: Generate SHA-256 checksum
         shell: pwsh
